@@ -165,9 +165,18 @@ class DownloadCoordinator(
         for (file in files) {
             val existing = downloadDao.byUrl(file.fileUrl)
             if (existing != null) {
-                if (existing.state == DownloadState.FAILED || existing.state == DownloadState.PAUSED) {
+                if (existing.state == DownloadState.FAILED || existing.state == DownloadState.PAUSED ||
+                    existing.state == DownloadState.MISSING
+                ) {
+                    val reset = existing.state == DownloadState.MISSING
                     downloadDao.update(
-                        existing.copy(state = DownloadState.QUEUED, error = null, updatedAt = now)
+                        existing.copy(
+                            state = DownloadState.QUEUED,
+                            error = null,
+                            segments = if (reset) "" else existing.segments,
+                            downloadedBytes = if (reset) 0 else existing.downloadedBytes,
+                            updatedAt = now,
+                        )
                     )
                     added++
                 }
@@ -193,11 +202,11 @@ class DownloadCoordinator(
 
     fun pause(id: Long) {
         pauseReasons.set(id, "Paused")
-        val job = jobs[id]
-        job?.cancel()
         scope.launch {
             pumpMutex.withLock {
-                job?.join()
+                // Read the job under the same lock used by pump/startLocked;
+                // otherwise a just-starting task can be missed by Pause.
+                jobs[id]?.cancelAndJoin()
                 pauseReasons.remove(id)
                 downloadDao.pauseIfActive(id, System.currentTimeMillis())
             }
@@ -206,11 +215,11 @@ class DownloadCoordinator(
 
     fun pauseAll(reason: String? = null, code: String? = "USER") {
         val resolved = reason ?: "Paused"
-        val snapshot = jobs.toMap()
-        snapshot.keys.forEach { pauseReasons.set(it, resolved) }
-        snapshot.values.forEach { it.cancel() }
         scope.launch {
             pumpMutex.withLock {
+                val snapshot = jobs.toMap()
+                snapshot.keys.forEach { pauseReasons.set(it, resolved) }
+                snapshot.values.forEach { it.cancel() }
                 snapshot.values.forEach { it.join() }
                 snapshot.keys.forEach { pauseReasons.remove(it) }
                 downloadDao.pauseAllActive(resolved, code, System.currentTimeMillis())
@@ -233,13 +242,16 @@ class DownloadCoordinator(
     fun retry(id: Long) = resume(id)
 
     fun cancelAndDelete(id: Long) {
-        val job = jobs[id]
         scope.launch {
-            job?.cancelAndJoin()
-            val rec = downloadDao.byId(id) ?: return@launch
-            deleteArtifacts(rec)
-            downloadDao.delete(id)
-            live.update { it - id }
+            pumpMutex.withLock {
+                // Serialize with pump/startLocked so cancellation cannot
+                // miss a worker that is being registered concurrently.
+                jobs[id]?.cancelAndJoin()
+                val rec = downloadDao.byId(id) ?: return@withLock
+                deleteArtifacts(rec)
+                downloadDao.delete(id)
+                live.update { it - id }
+            }
             pump()
         }
     }
@@ -369,9 +381,11 @@ class DownloadCoordinator(
         try {
             val probe = engine.probe(rec.url)
             val sizeChanged = rec.totalBytes > 0 && probe.totalBytes > 0 && probe.totalBytes != rec.totalBytes
-            val validatorChanged =
-                (rec.etag != null && probe.etag != null && rec.etag != probe.etag) ||
-                    (rec.lastModified != null && probe.lastModified != null && rec.lastModified != probe.lastModified)
+            val oldValidator = rec.etag?.takeUnless { it.startsWith("W/") } ?: rec.lastModified
+            val newValidator = probe.etag?.takeUnless { it.startsWith("W/") } ?: probe.lastModified
+            val validatorChanged = oldValidator != newValidator &&
+                (oldValidator != null || newValidator != null) &&
+                segments.any { it.downloaded > 0 }
             if (sizeChanged || validatorChanged) {
                 segments = emptyList()
                 total = probe.totalBytes
@@ -415,8 +429,8 @@ class DownloadCoordinator(
             rec = rec.copy(
                 totalBytes = total,
                 segments = SegmentPlanner.encode(segments),
-                etag = probe.etag ?: rec.etag,
-                lastModified = probe.lastModified ?: rec.lastModified,
+                etag = probe.etag,
+                lastModified = probe.lastModified,
                 mimeType = rec.mimeType ?: mimeFor(rec.fileName),
                 updatedAt = System.currentTimeMillis(),
             )

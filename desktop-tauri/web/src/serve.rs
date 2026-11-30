@@ -107,6 +107,7 @@ pub fn run(port: u16, lan: bool) -> ! {
         manager,
         sources: Mutex::new(lanfetch_engine::store::load_sources()),
         favorites: Mutex::new(lanfetch_engine::store::load_favorites()),
+        favorite_snapshots: Mutex::new(()),
         posters: Arc::new(poster_service::PosterService::new()),
         catalog: Arc::new(Mutex::new(CatalogState::default())),
     });
@@ -1062,6 +1063,9 @@ fn get_categories(state: &AppState, refresh: bool) -> Vec<CategoryDto> {
             return catalog.categories.iter().map(CategoryDto::from).collect();
         }
     }
+    // A source change or a newer feed may invalidate this snapshot
+    // while the network crawl runs. Do not publish stale categories.
+    let discovery_generation = lock(&state.catalog).generation;
     let sources = enabled_sources(state);
     if refresh {
         lanfetch_engine::catalog::clear_listing_cache();
@@ -1069,6 +1073,9 @@ fn get_categories(state: &AppState, refresh: bool) -> Vec<CategoryDto> {
     let categories = lanfetch_engine::catalog::discover_categories(&sources);
     let dtos: Vec<CategoryDto> = categories.iter().map(CategoryDto::from).collect();
     let mut catalog = lock(&state.catalog);
+    if catalog.generation != discovery_generation {
+        return catalog.categories.iter().map(CategoryDto::from).collect();
+    }
     catalog.categories = categories;
     catalog.feed = None;
     catalog.generation += 1;
@@ -1212,6 +1219,7 @@ fn get_title_detail(state: &AppState, folder_url: &str) -> Result<TitleDetailDto
 }
 
 fn toggle_favorite(state: &AppState, folder_url: String) -> bool {
+    let _snapshot_guard = lock(&state.favorite_snapshots);
     let now_favorite = {
         let mut favorites = lock(&state.favorites);
         if let Some(pos) = favorites.iter().position(|u| u == &folder_url) {
@@ -1473,6 +1481,7 @@ mod tests {
             manager: Manager::load(),
             sources: Mutex::new(lanfetch_engine::store::load_sources()),
             favorites: Mutex::new(lanfetch_engine::store::load_favorites()),
+            favorite_snapshots: Mutex::new(()),
             posters: Arc::new(poster_service::PosterService::new()),
             catalog: Arc::new(Mutex::new(CatalogState::default())),
         })

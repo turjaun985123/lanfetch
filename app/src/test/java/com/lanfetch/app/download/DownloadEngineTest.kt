@@ -177,6 +177,24 @@ class DownloadEngineTest {
         }
     }
 
+    @Test fun resumedRangeWithoutValidatorIsRejected() = runBlocking {
+        val payload = ByteArray(1_200_000) { 9 }
+        val tmp = Files.createTempFile("lanfetch-no-validator-", ".bin").toFile()
+        tmp.deleteOnExit()
+        val plan = SegmentPlanner.plan(payload.size.toLong(), 2)
+        val resumedPlan = listOf(plan[0].withDownloaded(plan[0].length / 2), plan[1])
+        val sink = FileSink(tmp)
+        sink.open()
+        RangeServer(payload, sendEtag = false).use { server ->
+            val engine = DownloadEngine(OkHttpClient())
+            val outcome = engine.run(
+                server.url("/movie.mkv"), sink, resumedPlan, payload.size.toLong(), "\"v1\"",
+            ) {}
+            sink.close()
+            assertEquals(DownloadOutcome.Stale, outcome)
+        }
+    }
+
     @Test fun cancellationStopsStalledReadImmediately() = runBlocking {
         val payload = ByteArray(1_200_000) { 1 }
         val tmp = Files.createTempFile("lanfetch-cancel-", ".bin").toFile()
@@ -218,6 +236,7 @@ class DownloadEngineTest {
         private val stallAfterBytes: Int = -1,
         private val truncateAfterBytes: Int = -1,
         private val onFirstChunkSent: (() -> Unit)? = null,
+        private val sendEtag: Boolean = true,
     ) : Closeable {
         private val socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         private val running = AtomicBoolean(true)
@@ -258,7 +277,7 @@ class DownloadEngineTest {
                         if (sendContentLength) append("Content-Length: $len\r\n")
                         append("Content-Range: bytes $start-$end/${data.size}\r\n")
                         if (sendAcceptRanges) append("Accept-Ranges: bytes\r\n")
-                        append("ETag: $etag\r\n")
+                        if (sendEtag) append("ETag: $etag\r\n")
                         append("Connection: close\r\n\r\n")
                     }
                     out.write(header.toByteArray())
@@ -267,7 +286,7 @@ class DownloadEngineTest {
                     val header = buildString {
                         append("HTTP/1.1 200 OK\r\n")
                         if (sendContentLength) append("Content-Length: ${data.size}\r\n")
-                        append("ETag: $etag\r\n")
+                        if (sendEtag) append("ETag: $etag\r\n")
                         append("Connection: close\r\n\r\n")
                     }
                     out.write(header.toByteArray())

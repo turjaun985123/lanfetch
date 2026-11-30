@@ -14,6 +14,9 @@ pub struct AppState {
     pub manager: Arc<Manager>,
     pub sources: Mutex<Vec<SourceItem>>,
     pub favorites: Mutex<Vec<String>>,
+    /// Serializes the favorites URL list with its persisted display
+    /// snapshots so concurrent toggles cannot overwrite each other.
+    pub favorite_snapshots: Mutex<()>,
     pub posters: Arc<PosterService>,
     pub catalog: Arc<Mutex<CatalogState>>,
 }

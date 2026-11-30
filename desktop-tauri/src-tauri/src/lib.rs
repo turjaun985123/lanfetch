@@ -26,6 +26,7 @@ pub fn run() {
         manager,
         sources: Mutex::new(store::load_sources()),
         favorites: Mutex::new(store::load_favorites()),
+        favorite_snapshots: Mutex::new(()),
         posters: posters.clone(),
         catalog: Arc::new(Mutex::new(commands::CatalogState::default())),
     };

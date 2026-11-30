@@ -1,54 +1,48 @@
 # LanFetch — Testing
 
-How LanFetch is tested today, what V2 adds, which CI job gates what, and —
-just as important — what is **not** tested and how that gap is covered
-instead. Claims in this document are limited to tests that actually run;
-anything else is labelled as a plan or a known limit.
+How LanFetch is tested today, which CI job gates each layer, and what remains
+unverified. Test counts reflect the checked-in test cases; CI is the authority
+on whether those tests pass.
 
-## 1. Current baseline (pre-V2, at the 1.6.0 line)
+## 1. Current coverage
 
-### Rust — 47 unit tests, all inside `lanfetch-engine`
+### Rust — 116 tests across the engine and web server
 
-| File | Tests | Covers |
+| Area | Tests | Covers |
 |---|---|---|
-| `engine/src/catalog.rs` | 24 | Title building, poster sniff/cache cap, copy merging, search ranking, category scoping |
-| `engine/src/meta.rs` | 9 | Release-name parsing (year/quality/season/episode/audio) |
-| `engine/src/core.rs` | 7 | Segment-planning math, filename sanitize, ETA format, listing parse |
-| `engine/src/poster_service.rs` | 4 | Key parsing, source dedup, content-type sniff |
-| `engine/src/store.rs` | 2 | Atomic write round-trip, corrupt-main → `.bak` fallback |
-| `engine/src/manager.rs` | **1** | The event-stamp counter only — **no lifecycle transition is tested** |
+| Engine unit tests | 67 | Catalog, parsing, download manager, storage and poster behavior |
+| `engine_matrix.rs` | 9 | Pause/resume, retry, restart recovery, validator changes, concurrency and removal |
+| `engine_integration.rs` | 20 | Real HTTP fixtures, byte-exact downloads, range validation, retries, redirects and feed behavior |
+| `perf_smoke.rs` | 3 | Indicative download and catalog timings |
+| Web server | 17 | Request parsing, auth, token rotation, Host checks, response headers, SSE limits and API routing |
 
-There is no `tests/` integration directory in any Rust crate, and no test
-HTTP server, fixture server, or failure-injection harness exists yet.
+The engine integration suites use in-process TCP fixtures and exercise the
+download manager against scripted server responses.
 
-### Android — 57 JVM unit tests, 12 files
+### Android — 60 JVM unit tests, 12 files
 
-Under `app/src/test/java/com/lanfetch/app/` (MetaParser 10, DownloadEngine 7,
-SegmentPlanner 7, AutoindexParser 6, H5aiJson 6, others 1–4). Notably,
-`DownloadEngineTest.kt` runs a real local socket server and proves
-probe-without-Accept-Ranges, segmented byte-exactness, resume with If-Range,
-stale-validator handling, and cancellation of a stalled read — exactly the
-behaviors the Rust engine does not yet prove. There are **no instrumented
-tests** (no `app/src/androidTest/`).
+Under `app/src/test/java/com/lanfetch/app/`. `DownloadEngineTest.kt` uses a
+real local socket server to cover probing, segmented byte-exactness, resume,
+validator handling, retries and cancellation. There are **no instrumented
+tests** (no `app/src/androidTest/`) or coordinator/Room/foreground-service
+integration tests.
 
-### Frontend — zero automated tests
+### Frontend — 6 Vitest files, 47 test cases
 
-`desktop-tauri/package.json` has no test runner. `npm run check`
-(`tsc --noEmit`) type-checks only `src/lib/{api,format,ui}.ts`; it cannot
-parse `.astro`, so the ~2,600-line page script is neither type-checked nor
-tested. The only frontend gate is the static responsive-guardrails step
-(grep of compiled CSS — a tripwire, not a layout test).
+Vitest covers formatting, Library derivation, Detail action state, Transfers
+row derivation, Settings merging and server-form validation. `npm run check`
+type-checks `src/**/*`, including the TypeScript modules and tests, but does
+not type-check the inline module script in `index.astro`. There are no browser
+rendering or visual-regression tests. CI's responsive guardrails inspect
+compiled CSS and are static tripwires, not layout tests.
 
 ### Explicitly untested today (Wave 0 findings)
 
-- The Rust download lifecycle end to end: probe, ready gating, pause/resume/
-  retry over real HTTP, segmented transfer, completion validation.
-- The web server (`web/src/serve.rs`): parsing, routing, limits, LAN
-  exposure behavior — 0 tests.
-- Task persistence/recovery across a kill/restart with an in-flight download.
-- Tauri command contracts (0 tests in `src-tauri/`); the frontend↔backend
+- Tauri command contracts (there are no direct tests in `src-tauri/`); the frontend↔backend
   contract rests on shared Rust DTO types plus unchecked TS casts.
-- Rendered UI behavior in any browser (see §7).
+- Android download-coordinator cancellation races, partial-file recovery,
+  Room migrations and foreground-service lifecycle behavior.
+- Rendered UI behavior in any browser (see §8).
 
 ## 2. V2 test architecture — principles
 
@@ -139,15 +133,15 @@ claimed from Vitest — see §7.
 
 ## 6. Android regression
 
-- The existing 57 JVM tests keep running in CI unchanged; any V2-era
-  Android change must keep them green.
-- **Schema/migration notes (Wave 0):** Room is at v9 with a non-destructive
-  3→9 chain, but there is no 1→2/2→3 path (a pre-v3 install would crash on
-  open — no destructive fallback is configured) and the exported
-  `9.json` schema was never committed (`app/schemas/` stops at 8), so
-  8→9 is currently untestable with MigrationTestHelper. V2 hygiene:
-  commit `9.json`, add a migration test for 8→9, and make an explicit,
-  reviewed decision on the pre-v3 path — no silent destructive fallback.
+- The existing 60 JVM tests run in CI; any Android change must keep them green.
+- **Schema/migration notes:** Room is at v9 with a non-destructive 3→9
+  migration chain. Versions 1–2 intentionally use
+  `fallbackToDestructiveMigrationFrom(true, 1, 2)` because their schemas
+  were never exported; this decision and its data-loss boundary are
+  documented in `docs/MIGRATION.md` §5.1 and `app/src/main/java/com/lanfetch/app/data/Db.kt`.
+  The exported `9.json` schema is still missing (`app/schemas/` stops at 8),
+  so the 8→9 migration cannot yet be verified with MigrationTestHelper.
+  Commit the v9 schema and add a migration test for 8→9.
 - The Android engine tests are the behavioral reference for the Rust
   matrix in §3; where behaviors differ, the parity spec — not whichever
   implementation happens to exist — decides which side is wrong.
@@ -161,14 +155,16 @@ claimed from Vitest — see §7.
 
 | Job | Runs | Gates |
 |---|---|---|
-| `frontend` | Version consistency, `npm ci`, `tsc --noEmit`, Astro build, static responsive guardrails; **V2 adds Vitest** | Type errors, build breaks, guardrail regressions |
-| `backend` | `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --locked --workspace` (**V2: includes the §3 integration suite**) | Format, lints, all Rust tests |
+| `frontend` | Version consistency, `npm ci`, `tsc --noEmit`, Vitest, Astro build and static responsive guardrails | Type errors, unit-test failures, build breaks and guardrail regressions |
+| `backend` | `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --locked --workspace` | Format, lints, engine and web server tests |
 | `bundle` | Tauri build, `.deb` packaging with Package/Version identity assert, web binary `ldd` no-GUI-libs assert | Packaging identity |
-| `web-arm64` / `web-android-arm64` | Cross builds (+ engine tests where the runner supports them) | Cross-target compilation |
+| `web-arm64` / `web-android-arm64` | Native ARM64 and Android NDK web-binary builds | Cross-target compilation |
 | `release` (tags) | Publishes the four assets after read-back verification | Release integrity |
 
-`.github/workflows/android.yml`: `testDebugUnitTest` (the 57 tests),
-`lintDebug`, `assembleDebug`; signed release APKs on `v*` tags.
+`.github/workflows/android.yml`: `testDebugUnitTest` (the 60 tests),
+`lintDebug`, `assembleDebug`; signed release APKs on `v*` tags. Manual
+dispatches run the validation build by default; the optional
+`build_signed_release` input enables signed ABI artifacts when needed.
 
 A wave is done only when its CI run is verified green **at job and step
 level** — never from a run-level badge or a watcher exit code alone.
@@ -191,10 +187,9 @@ level** — never from a run-level badge or a watcher exit code alone.
 - **ARM and Android-ARM binaries cannot execute on the x86 CI/VM hosts**
   beyond their native-runner test jobs; the Termux runtime verdict
   belongs to the user's device.
-- **The page script inside `index.astro` stays outside type checking**
-  until the Wave 4 module extraction moves logic into `.ts` files that
-  `tsc` and Vitest can reach; adopting `@astrojs/check` is a separate,
-  explicit decision.
+- **The inline module script in `index.astro` stays outside TypeScript
+  checking.** Screen logic is in checked `.ts` modules, but the shell's
+  inline boot and navigation code is not covered by `tsc` or Vitest.
 - **Real DhakaFlix servers are unreachable from CI** (ISP-LAN only), so
   all network behavior is proven against the scripted local server; the
   final real-server verdict is the user's, on their network.

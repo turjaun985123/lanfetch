@@ -153,6 +153,10 @@ pub async fn get_categories(
             return Ok(catalog.categories.iter().map(CategoryDto::from).collect());
         }
     }
+    // Source mutations and newer catalog sessions advance this
+    // generation while discovery runs off-lock. Publish only when
+    // the source/catalog snapshot we crawled is still current.
+    let discovery_generation = lock(&state.catalog).generation;
     let sources = enabled_sources(&state);
     let catalog_state = state.catalog.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -162,6 +166,9 @@ pub async fn get_categories(
         let categories = crate::catalog::discover_categories(&sources);
         let dtos: Vec<CategoryDto> = categories.iter().map(CategoryDto::from).collect();
         let mut catalog = lock(&catalog_state);
+        if catalog.generation != discovery_generation {
+            return catalog.categories.iter().map(CategoryDto::from).collect();
+        }
         catalog.categories = categories;
         catalog.feed = None;
         catalog.generation += 1;
@@ -344,6 +351,7 @@ pub fn start_download(
 /// the snapshot again.
 #[tauri::command]
 pub fn toggle_favorite(state: State<'_, AppState>, folder_url: String) -> bool {
+    let _snapshot_guard = lock(&state.favorite_snapshots);
     let now_favorite = {
         let mut favorites = lock(&state.favorites);
         if let Some(pos) = favorites.iter().position(|u| u == &folder_url) {

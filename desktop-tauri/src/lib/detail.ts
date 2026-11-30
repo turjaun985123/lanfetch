@@ -144,7 +144,10 @@ export function createDetail(ctx: DetailCtx): DetailScreen {
         paint();
         void refreshDetailFiles();
       } catch {
+        // The action can fail after the button was disabled; restore
+        // its current state and tell the user how to recover.
         paint();
+        toast('Could not queue ' + f.fileName + '. Check the connection and try again.', 'alert');
       } finally {
         pendingFileClicks.delete(f.fileUrl);
         // Drain any refresh that deferred while this click
@@ -204,15 +207,21 @@ export function createDetail(ctx: DetailCtx): DetailScreen {
             all.disabled = true;
             all.textContent = 'Queueing…';
             let last: DownloadListDto | null = null;
+            let failed = 0;
             try {
               for (const f of actionable) {
                 try {
                   last = await api.startDownload(f.fileUrl, f.fileName);
                 } catch {
-                  // one bad file must not stop the season
+                  // Keep queueing the remaining files, then report
+                  // how many could not be added.
+                  failed++;
                 }
               }
               if (last) ctx.renderDownloads(last);
+              if (failed > 0) {
+                toast(failed + ' file' + (failed === 1 ? '' : 's') + ' could not be queued.', 'alert');
+              }
             } finally {
               // If every start failed, restore the button —
               // otherwise it wedges on "Queueing…" until the
@@ -455,14 +464,25 @@ export function createDetail(ctx: DetailCtx): DetailScreen {
     };
     const onFavClick = async () => {
       if (!detailTitle) return;
-      const now = await api.toggleFavorite(detailTitle.folderUrl);
-      detailTitle.isFavorite = now;
-      paintFav();
-      if (now) {
-        const ic = ctx.status('detail-fav-icon');
-        ic.classList.remove('fav-pop');
-        void ic.offsetWidth;
-        ic.classList.add('fav-pop');
+      const title = detailTitle;
+      const button = ctx.status('detail-fav') as HTMLButtonElement;
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        const now = await api.toggleFavorite(title.folderUrl);
+        if (detailTitle?.folderUrl !== title.folderUrl) return;
+        detailTitle.isFavorite = now;
+        paintFav();
+        if (now) {
+          const ic = ctx.status('detail-fav-icon');
+          ic.classList.remove('fav-pop');
+          void ic.offsetWidth;
+          ic.classList.add('fav-pop');
+        }
+      } catch {
+        toast('Could not update this favorite. Please try again.', 'alert');
+      } finally {
+        button.disabled = false;
       }
     };
     const back = document.getElementById('detail-back')!;

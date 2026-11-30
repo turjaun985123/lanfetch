@@ -691,10 +691,14 @@ body::-webkit-scrollbar {
     }
   }
   .toast {
-    @apply pointer-events-auto rounded-lg border border-hairline bg-surface px-3.5 py-2.5 text-body shadow-pop;
+    @apply pointer-events-auto flex items-center gap-2 rounded-lg border border-hairline bg-surface px-3.5 py-2.5 text-body shadow-pop;
+    max-width: min(420px, calc(100vw - 32px));
   }
   .toast.is-alert {
     border-color: var(--failed);
+  }
+  .toast-dismiss {
+    @apply -my-1 -mr-1 shrink-0;
   }
   .dialog {
     @apply rounded-xl border border-hairline bg-surface p-5 text-ink shadow-pop;

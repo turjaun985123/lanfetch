@@ -117,6 +117,7 @@ export function createServers(ctx: ServersCtx): ServersScreen {
           void loadProbes();
         } catch {
           toggle.checked = !toggle.checked;
+          toast('Could not update ' + s.name + '.', 'alert');
         }
       });
       row.append(main, toggle);
@@ -194,25 +195,30 @@ export function createServers(ctx: ServersCtx): ServersScreen {
     );
   }
   async function loadProbes() {
-    const results = await api.probeSources();
-    probeMap.clear();
-    for (const p of results) probeMap.set(p.name, p);
-    renderServers();
-    const up = results.filter((r) => r.status === 'up').length;
-    ctx.status('srv-status').textContent =
-      up + ' of ' + results.length + ' servers online';
-    // Compact rail: server health survives as a dot on the
-    // Servers nav item (Agent 12); words live in its label.
-    const railDot = document.getElementById('rail-servers-dot');
-    if (railDot) {
-      railDot.className =
-        'rail-dot status-dot' +
-        (up > 0 ? ' is-up' : results.length > 0 ? ' is-down' : '');
+    try {
+      const results = await api.probeSources();
+      probeMap.clear();
+      for (const p of results) probeMap.set(p.name, p);
+      renderServers();
+      const up = results.filter((r) => r.status === 'up').length;
+      ctx.status('srv-status').textContent =
+        up + ' of ' + results.length + ' servers online';
+      // Compact rail: server health survives as a dot on the
+      // Servers nav item (Agent 12); words live in its label.
+      const railDot = document.getElementById('rail-servers-dot');
+      if (railDot) {
+        railDot.className =
+          'rail-dot status-dot' +
+          (up > 0 ? ' is-up' : results.length > 0 ? ' is-down' : '');
+      }
+      document
+        .querySelector('#nav .nav-item[data-view="servers"]')
+        ?.setAttribute('aria-label', 'Servers, ' + up + ' online');
+      ctx.libraryStatus(up);
+    } catch {
+      ctx.status('srv-status').textContent = 'Could not check server status. Try again.';
+      toast('Could not check server status. Your saved servers are unchanged.', 'alert');
     }
-    document
-      .querySelector('#nav .nav-item[data-view="servers"]')
-      ?.setAttribute('aria-label', 'Servers, ' + up + ' online');
-        ctx.libraryStatus(up);
   }
   // Add-server: honest minimal validation only (Agent 23) —
   // non-empty name, non-empty whitespace-free address. No

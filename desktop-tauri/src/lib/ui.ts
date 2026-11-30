@@ -73,14 +73,16 @@ export function createDropdown(opts: {
   btn.type = 'button';
   btn.setAttribute('aria-haspopup', 'listbox');
   btn.setAttribute('aria-expanded', 'false');
-  btn.setAttribute('aria-label', opts.label);
   const text = el('span', 'dd-text');
   const chev = icon('chevron-down', 16);
   chev.classList.add('dd-chev');
   btn.append(text, chev);
   const list = el('ul', 'dd-list hidden');
+  list.id = opts.id + '-listbox';
+  list.tabIndex = -1;
   list.setAttribute('role', 'listbox');
   list.setAttribute('aria-label', opts.label);
+  btn.setAttribute('aria-controls', list.id);
   root.append(btn, list);
 
   function renderList(): void {
@@ -104,8 +106,8 @@ export function createDropdown(opts: {
     text.textContent = found ? found.label : current;
     btn.setAttribute('aria-expanded', String(open));
     if (open && active >= 0)
-      btn.setAttribute('aria-activedescendant', opts.id + '-opt-' + active);
-    else btn.removeAttribute('aria-activedescendant');
+      list.setAttribute('aria-activedescendant', opts.id + '-opt-' + active);
+    else list.removeAttribute('aria-activedescendant');
   }
 
   function setActive(i: number): void {
@@ -136,6 +138,7 @@ export function createDropdown(opts: {
       );
       renderList();
       document.addEventListener('pointerdown', onDocPointer, true);
+      list.focus({ preventScroll: true });
     } else {
       document.removeEventListener('pointerdown', onDocPointer, true);
     }
@@ -194,6 +197,7 @@ export function createDropdown(opts: {
       case 'Escape':
         e.preventDefault();
         setOpen(false);
+        btn.focus();
         break;
       case 'Tab':
         setOpen(false);
@@ -214,6 +218,7 @@ export function createDropdown(opts: {
 
   btn.addEventListener('click', onBtnClick);
   btn.addEventListener('keydown', onKey);
+  list.addEventListener('keydown', onKey);
   renderList();
   syncButton();
 
@@ -227,6 +232,7 @@ export function createDropdown(opts: {
     },
     setOptions(next: DropdownOption[]): void {
       options = next;
+      active = options.length === 0 ? -1 : Math.min(active, options.length - 1);
       renderList();
       syncButton();
     },
@@ -234,6 +240,7 @@ export function createDropdown(opts: {
       document.removeEventListener('pointerdown', onDocPointer, true);
       btn.removeEventListener('click', onBtnClick);
       btn.removeEventListener('keydown', onKey);
+      list.removeEventListener('keydown', onKey);
     },
   };
 }
@@ -272,15 +279,17 @@ export function createMultiDropdown(opts: {
   btn.type = 'button';
   btn.setAttribute('aria-haspopup', 'listbox');
   btn.setAttribute('aria-expanded', 'false');
-  btn.setAttribute('aria-label', opts.label);
   const text = el('span', 'dd-text');
   const chev = icon('chevron-down', 16);
   chev.classList.add('dd-chev');
   btn.append(text, chev);
   const list = el('ul', 'dd-list hidden');
+  list.id = opts.id + '-listbox';
+  list.tabIndex = -1;
   list.setAttribute('role', 'listbox');
   list.setAttribute('aria-multiselectable', 'true');
   list.setAttribute('aria-label', opts.label);
+  btn.setAttribute('aria-controls', list.id);
   root.append(btn, list);
 
   function renderList(): void {
@@ -307,8 +316,8 @@ export function createMultiDropdown(opts: {
     root.classList.toggle('dd-on', selected.size > 0);
     btn.setAttribute('aria-expanded', String(open));
     if (open && active >= 0)
-      btn.setAttribute('aria-activedescendant', opts.id + '-opt-' + active);
-    else btn.removeAttribute('aria-activedescendant');
+      list.setAttribute('aria-activedescendant', opts.id + '-opt-' + active);
+    else list.removeAttribute('aria-activedescendant');
   }
 
   function setActive(i: number): void {
@@ -339,6 +348,7 @@ export function createMultiDropdown(opts: {
       );
       renderList();
       document.addEventListener('pointerdown', onDocPointer, true);
+      list.focus({ preventScroll: true });
     } else {
       document.removeEventListener('pointerdown', onDocPointer, true);
     }
@@ -416,6 +426,7 @@ export function createMultiDropdown(opts: {
 
   btn.addEventListener('click', onBtnClick);
   btn.addEventListener('keydown', onKey);
+  list.addEventListener('keydown', onKey);
   renderList();
   syncButton();
 
@@ -429,6 +440,7 @@ export function createMultiDropdown(opts: {
     },
     setOptions(next: DropdownOption[]): void {
       options = next;
+      active = options.length === 0 ? -1 : Math.min(active, options.length - 1);
       renderList();
       syncButton();
     },
@@ -436,6 +448,7 @@ export function createMultiDropdown(opts: {
       document.removeEventListener('pointerdown', onDocPointer, true);
       btn.removeEventListener('click', onBtnClick);
       btn.removeEventListener('keydown', onKey);
+      list.removeEventListener('keydown', onKey);
     },
   };
 }
@@ -452,16 +465,22 @@ export function toast(
   const node = document.createElement('div');
   node.className = 'toast' + (kind === 'alert' ? ' is-alert' : '');
   node.setAttribute('role', kind === 'alert' ? 'alert' : 'status');
-  node.textContent = message;
-  region.append(node);
   if (kind === 'alert') {
-    // Failures must not vanish on a timer (Agent 37): alert
-    // toasts stay until dismissed by click.
-    node.title = 'Click to dismiss';
-    node.style.pointerEvents = 'auto';
-    node.style.cursor = 'pointer';
-    node.addEventListener('click', () => node.remove());
+    // Failures stay visible until dismissed. Use a real button so
+    // keyboard and switch users can dismiss the message too.
+    node.append(el('span', 'min-w-0 flex-1', message));
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'icon-btn toast-dismiss';
+    dismiss.setAttribute('aria-label', 'Dismiss alert');
+    dismiss.append(icon('close', 16));
+    dismiss.addEventListener('click', () => node.remove());
+    node.append(dismiss);
   } else {
+    node.textContent = message;
+  }
+  region.append(node);
+  if (kind !== 'alert') {
     window.setTimeout(() => node.remove(), 4000);
   }
 }

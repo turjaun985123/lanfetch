@@ -121,9 +121,8 @@ jobs:
         run: cargo clippy --locked --workspace -- -D warnings
 
       - name: Unit tests
-        # The engine suite (47 tests from core/catalog/meta/store/
-        # manager) must pass unmodified in its new home — now the
-        # engine crate, shared by the desktop app and the web binary.
+        # Engine unit and integration suites plus the web server's
+        # request/auth regression tests gate the shared backend.
         run: cargo test --locked --workspace
 
       - name: Perf smoke timings (indicative only — not a benchmark)

@@ -86,18 +86,31 @@ export function createSettings(ctx: SettingsCtx): SettingsScreen {
 
   // ---- settings ---------------------------------------------------------------
   let currentSettings: SettingsDto | null = null;
+  let settingsWriteQueue: Promise<void> = Promise.resolve();
+  let settingsRevision = 0;
   async function persistSettings(
     patch: Partial<SettingsDto>,
   ): Promise<void> {
     if (!currentSettings) return;
-    try {
-      currentSettings = await api.updateSettings(
-          mergeSettings(currentSettings, patch),
-        );
-    } catch {
-      // Browser preview or IPC failure: the local UI state the
-      // user just set stays as they left it.
-    }
+    // Settings are whole-object writes. Queue snapshots so rapid
+    // changes cannot race and let an older response overwrite a
+    // newer choice or persist an older combination last.
+    currentSettings = mergeSettings(currentSettings, patch);
+    const snapshot = currentSettings;
+    const revision = ++settingsRevision;
+    settingsWriteQueue = settingsWriteQueue.then(async () => {
+      try {
+        const saved = await api.updateSettings(snapshot);
+        if (revision === settingsRevision) currentSettings = saved;
+      } catch {
+        // Keep the optimistic UI choice, but make the failed save
+        // visible so the user knows it may not survive a restart.
+        if (revision === settingsRevision) {
+          toast('Could not save settings. Your changes may be lost when LanFetch closes.', 'alert');
+        }
+      }
+    });
+    await settingsWriteQueue;
   }
   const sel = (id: string) =>
     document.getElementById(id) as HTMLSelectElement;

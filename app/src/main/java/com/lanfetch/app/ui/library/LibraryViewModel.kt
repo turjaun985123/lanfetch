@@ -215,6 +215,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private val _detailLoading = MutableStateFlow(false)
     private val _detailError = MutableStateFlow<String?>(null)
     private var loadFilesJob: Job? = null
+    private var detailRequestGeneration = 0L
 
     val detailSheet: StateFlow<DetailSheetState> = combine(
         _detailTitle,
@@ -786,6 +787,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectTitle(title: LiveTitle) {
+        val request = ++detailRequestGeneration
         _detailTitle.value = title
         _detailError.value = null
         loadFilesJob?.cancel()
@@ -799,15 +801,19 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         _detailFiles.value = title.cachedFiles
         _detailLoading.value = true
         loadFilesJob = viewModelScope.launch {
-            val loaded = runCatching { liveClient.loadFiles(title) }
-            loaded.onSuccess { files ->
+            try {
+                val files = liveClient.loadFiles(title)
+                if (request != detailRequestGeneration) return@launch
                 _detailFiles.value = files
                 _detailLoading.value = false
                 if (files.isEmpty()) {
                     _detailError.value = "No video files found in this folder."
                 }
                 updateTitleFilesCache(title.folderUrl, files)
-            }.onFailure { err ->
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                if (request != detailRequestGeneration) return@launch
                 _detailLoading.value = false
                 if (_detailFiles.value.isEmpty()) {
                     _detailError.value = err.message ?: "Failed to load files from server."
@@ -818,16 +824,22 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     fun retrySelectedFiles() {
         val current = _detailTitle.value ?: return
+        val request = ++detailRequestGeneration
         loadFilesJob?.cancel()
         _detailError.value = null
         _detailLoading.value = true
         loadFilesJob = viewModelScope.launch {
-            val loaded = runCatching { liveClient.loadFiles(current.copy(filesLoaded = false), forceRefresh = true) }
-            loaded.onSuccess { files ->
+            try {
+                val files = liveClient.loadFiles(current.copy(filesLoaded = false), forceRefresh = true)
+                if (request != detailRequestGeneration) return@launch
                 _detailFiles.value = files
                 _detailLoading.value = false
+                _detailError.value = if (files.isEmpty()) "No video files found in this folder." else null
                 updateTitleFilesCache(current.folderUrl, files)
-            }.onFailure { err ->
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                if (request != detailRequestGeneration) return@launch
                 _detailLoading.value = false
                 _detailError.value = err.message ?: "Failed to load files from server."
             }
@@ -835,6 +847,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeTitle() {
+        detailRequestGeneration++
         loadFilesJob?.cancel()
         _detailTitle.value = null
         _detailFiles.value = emptyList()

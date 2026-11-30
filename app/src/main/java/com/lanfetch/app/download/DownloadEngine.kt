@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -24,6 +25,19 @@ import kotlin.coroutines.coroutineContext
 private data class ContentRange(val start: Long, val end: Long, val total: Long)
 
 private class StaleFileException(message: String = "Server file changed") : IOException(message)
+
+/** A 206 response must belong to the same representation we probed. */
+private fun validateResponseValidator(response: Response, validator: String?) {
+    if (validator == null) return
+    val header = if (validator.startsWith('"') || validator.startsWith("W/")) {
+        "ETag"
+    } else {
+        "Last-Modified"
+    }
+    if (response.header(header) != validator) {
+        throw StaleFileException("Server validator changed or was omitted")
+    }
+}
 
 /**
  * Segmented HTTP download engine.
@@ -242,9 +256,21 @@ class DownloadEngine(
                             val range = parseContentRange(res.header("Content-Range"))
                                 ?: throw IllegalStateException("Missing Content-Range")
                             if (range.start != from) throw StaleFileException("Server returned a different range")
+                            if (range.end < range.start ||
+                                (!segment.openEnded && range.end > segment.end) ||
+                                (totalBytes > 0 && range.end >= totalBytes)
+                            ) {
+                                throw StaleFileException("Server returned an invalid range end")
+                            }
                             if (range.total > 0 && totalBytes > 0 && range.total != totalBytes) {
                                 throw StaleFileException("Server file size changed")
                             }
+                            val expectedLength = range.end - range.start + 1
+                            val responseLength = res.header("Content-Length")?.toLongOrNull()
+                            if (responseLength != null && responseLength != expectedLength) {
+                                throw StaleFileException("Server returned an inconsistent range length")
+                            }
+                            validateResponseValidator(res, validator)
                         }
                         res.code == 416 -> throw StaleFileException("Requested range no longer exists")
                         else -> throw IllegalStateException("HTTP ${res.code}")
@@ -327,9 +353,18 @@ class DownloadEngine(
                         val range = parseContentRange(res.header("Content-Range"))
                             ?: throw IllegalStateException("Missing Content-Range")
                         if (range.start != existing) throw StaleFileException("Server returned a different range")
+                        if (range.end < range.start || (totalBytes > 0 && range.end >= totalBytes)) {
+                            throw StaleFileException("Server returned an invalid range end")
+                        }
                         if (range.total > 0 && totalBytes > 0 && range.total != totalBytes) {
                             throw StaleFileException("Server file size changed")
                         }
+                        val expectedLength = range.end - range.start + 1
+                        val responseLength = res.header("Content-Length")?.toLongOrNull()
+                        if (responseLength != null && responseLength != expectedLength) {
+                            throw StaleFileException("Server returned an inconsistent range length")
+                        }
+                        validateResponseValidator(res, validator)
                     } else if (res.code == 416) {
                         throw StaleFileException("Requested range no longer exists")
                     } else if (!res.isSuccessful) {
