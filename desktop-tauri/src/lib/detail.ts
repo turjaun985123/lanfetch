@@ -19,7 +19,7 @@ import type {
   TitleDto,
 } from './api';
 import { fmtBytes, initials } from './format';
-import { el, icon } from './ui';
+import { el, icon, toast } from './ui';
 
 export interface DetailCtx {
   /** The shell's element-by-id helper. */
