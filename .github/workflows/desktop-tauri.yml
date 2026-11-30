@@ -2,8 +2,13 @@ name: Desktop Tauri CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ '**' ]
     tags: [ 'desktop-tauri-v*' ]
+    paths:
+      - 'desktop-tauri/**'
+      - '.github/workflows/desktop-tauri.yml'
+  pull_request:
+    branches: [ main ]
     paths:
       - 'desktop-tauri/**'
       - '.github/workflows/desktop-tauri.yml'
