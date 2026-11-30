@@ -114,7 +114,10 @@ pub fn run(port: u16, lan: bool) -> ! {
 
     let cfg = Arc::new(ServerCfg {
         lan,
-        token: lanfetch_engine::store::load_or_create_web_token(),
+        token: lanfetch_engine::store::load_or_create_web_token().unwrap_or_else(|error| {
+            eprintln!("LanFetch web mode: {error}");
+            std::process::exit(1);
+        }),
         version: env!("CARGO_PKG_VERSION").to_string(),
     });
 
@@ -915,7 +918,7 @@ fn dispatch(state: &AppState, cmd: &str, args: &Value) -> Result<Value, String> 
                 .enqueue(arg_str(args, "url")?, arg_str(args, "name")?);
             to_json(download_list(&state.manager))
         }
-        "toggle_favorite" => to_json(toggle_favorite(state, arg_str(args, "folderUrl")?)),
+        "toggle_favorite" => to_json(toggle_favorite(state, arg_str(args, "folderUrl")?)?),
         "get_favorites" => to_json(get_favorites(state)),
         "get_downloads" => to_json(download_list(&state.manager)),
         "pause_download" => {
@@ -980,11 +983,11 @@ fn dispatch(state: &AppState, cmd: &str, args: &Value) -> Result<Value, String> 
                 language: arg_str(args, "language")?,
                 onboarding_done: arg_bool(args, "onboardingDone"),
             };
-            state.manager.apply_settings(settings.clone());
+            state.manager.apply_settings(settings.clone())?;
             to_json(SettingsDto::from(&settings))
         }
-        "get_web_token" => to_json(lanfetch_engine::store::load_or_create_web_token()),
-        "regenerate_web_token" => to_json(lanfetch_engine::store::regenerate_web_token()),
+        "get_web_token" => to_json(lanfetch_engine::store::load_or_create_web_token()?),
+        "regenerate_web_token" => to_json(lanfetch_engine::store::regenerate_web_token()?),
         "add_source" => to_json(add_source(
             state,
             arg_str(args, "name")?,
@@ -1218,22 +1221,17 @@ fn get_title_detail(state: &AppState, folder_url: &str) -> Result<TitleDetailDto
     })
 }
 
-fn toggle_favorite(state: &AppState, folder_url: String) -> bool {
+fn toggle_favorite(state: &AppState, folder_url: String) -> Result<bool, String> {
     let _snapshot_guard = lock(&state.favorite_snapshots);
-    let now_favorite = {
-        let mut favorites = lock(&state.favorites);
-        if let Some(pos) = favorites.iter().position(|u| u == &folder_url) {
-            favorites.remove(pos);
-            false
-        } else {
-            favorites.push(folder_url.clone());
-            true
-        }
+    let mut next_favorites = lock(&state.favorites).clone();
+    let now_favorite = if let Some(pos) = next_favorites.iter().position(|u| u == &folder_url) {
+        next_favorites.remove(pos);
+        false
+    } else {
+        next_favorites.push(folder_url.clone());
+        true
     };
-    {
-        let favorites = lock(&state.favorites);
-        lanfetch_engine::store::save_favorites(&favorites);
-    }
+    let old_snapshots = lanfetch_engine::store::load_favorite_titles();
     let mut snapshots = lanfetch_engine::store::load_favorite_titles();
     snapshots.retain(|s| s.folder_url != folder_url);
     if now_favorite {
@@ -1242,8 +1240,13 @@ fn toggle_favorite(state: &AppState, folder_url: String) -> bool {
             snapshots.push(lanfetch_engine::store::FavTitle::from(title));
         }
     }
-    lanfetch_engine::store::save_favorite_titles(&snapshots);
-    now_favorite
+    lanfetch_engine::store::save_favorite_titles(&snapshots)?;
+    if let Err(error) = lanfetch_engine::store::save_favorites(&next_favorites) {
+        let _ = lanfetch_engine::store::save_favorite_titles(&old_snapshots);
+        return Err(error);
+    }
+    *lock(&state.favorites) = next_favorites;
+    Ok(now_favorite)
 }
 
 fn get_favorites(state: &AppState) -> Vec<TitleDto> {
@@ -1347,13 +1350,17 @@ fn add_source(state: &AppState, name: String, root_url: String) -> Result<Vec<So
         if sources.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
             return Err("A server with this name already exists.".to_string());
         }
+        let previous = sources.clone();
         sources.push(SourceItem {
             name,
             root_url,
             enabled: true,
             custom: true,
         });
-        lanfetch_engine::store::save_sources(&sources);
+        if let Err(error) = lanfetch_engine::store::save_sources(&sources) {
+            *sources = previous;
+            return Err(error);
+        }
     }
     invalidate_catalog(state);
     Ok(sources_dto(state))
@@ -1369,8 +1376,12 @@ fn remove_source(state: &AppState, name: String) -> Result<Vec<SourceDto>, Strin
             }
             _ => {}
         }
+        let previous = sources.clone();
         sources.retain(|s| s.name != name);
-        lanfetch_engine::store::save_sources(&sources);
+        if let Err(error) = lanfetch_engine::store::save_sources(&sources) {
+            *sources = previous;
+            return Err(error);
+        }
     }
     invalidate_catalog(state);
     Ok(sources_dto(state))
@@ -1383,11 +1394,15 @@ fn set_source_enabled(
 ) -> Result<Vec<SourceDto>, String> {
     {
         let mut sources = lock(&state.sources);
+        let previous = sources.clone();
         match sources.iter_mut().find(|s| s.name == name) {
             None => return Err("No such server.".to_string()),
             Some(s) => s.enabled = enabled,
         }
-        lanfetch_engine::store::save_sources(&sources);
+        if let Err(error) = lanfetch_engine::store::save_sources(&sources) {
+            *sources = previous;
+            return Err(error);
+        }
     }
     invalidate_catalog(state);
     Ok(sources_dto(state))
@@ -1652,13 +1667,13 @@ mod tests {
     fn token_regeneration_invalidates_old_token() {
         let _guard = lock(&HOME_LOCK);
         test_home();
-        let old = lanfetch_engine::store::load_or_create_web_token();
+        let old = lanfetch_engine::store::load_or_create_web_token().unwrap();
         let cfg = test_cfg(true, "startup-snapshot");
         assert!(authorized(
             &request("GET", "/api/v1/downloads", "", bearer(&old), &[]),
             &cfg
         ));
-        let new = lanfetch_engine::store::regenerate_web_token();
+        let new = lanfetch_engine::store::regenerate_web_token().unwrap();
         assert_ne!(old, new);
         assert!(
             !authorized(

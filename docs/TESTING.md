@@ -6,11 +6,11 @@ on whether those tests pass.
 
 ## 1. Current coverage
 
-### Rust — 116 tests across the engine and web server
+### Rust — 117 tests across the engine and web server
 
 | Area | Tests | Covers |
 |---|---|---|
-| Engine unit tests | 67 | Catalog, parsing, download manager, storage and poster behavior |
+| Engine unit tests | 68 | Catalog, parsing, download manager, storage and poster behavior |
 | `engine_matrix.rs` | 9 | Pause/resume, retry, restart recovery, validator changes, concurrency and removal |
 | `engine_integration.rs` | 20 | Real HTTP fixtures, byte-exact downloads, range validation, retries, redirects and feed behavior |
 | `perf_smoke.rs` | 3 | Indicative download and catalog timings |
@@ -19,11 +19,12 @@ on whether those tests pass.
 The engine integration suites use in-process TCP fixtures and exercise the
 download manager against scripted server responses.
 
-### Android — 60 JVM unit tests, 12 files
+### Android — 62 JVM unit tests, 12 files
 
 Under `app/src/test/java/com/lanfetch/app/`. `DownloadEngineTest.kt` uses a
 real local socket server to cover probing, segmented byte-exactness, resume,
-validator handling, retries and cancellation. There are **no instrumented
+validator handling, retries and cancellation. Sink tests also cover persisted
+partial-range SHA-256 checksums and physical file length. There are **no instrumented
 tests** (no `app/src/androidTest/`) or coordinator/Room/foreground-service
 integration tests.
 
@@ -42,6 +43,10 @@ compiled CSS and are static tripwires, not layout tests.
   contract rests on shared Rust DTO types plus unchecked TS casts.
 - Android download-coordinator cancellation races, partial-file recovery,
   Room migrations and foreground-service lifecycle behavior.
+- End-to-end coordinator recovery still needs an instrumented test: JVM tests
+  cover digest serialization and file-sink checksum primitives, while the
+  coordinator rejects unverifiable partial ranges and checks stored SHA-256
+  prefixes before resuming.
 - Rendered UI behavior in any browser (see §8).
 
 ## 2. V2 test architecture — principles

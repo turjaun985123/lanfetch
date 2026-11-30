@@ -34,7 +34,7 @@ pub fn bak_path(path: &std::path::Path) -> PathBuf {
 /// of the same file interleave and tear each other's staging — and the
 /// staged file is `sync_all`ed before the rename, so a power loss
 /// cannot leave the renamed file hollow.
-pub fn write_atomic(path: &std::path::Path, contents: &str) {
+pub fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -47,14 +47,31 @@ pub fn write_atomic(path: &std::path::Path, contents: &str) {
         f.write_all(contents.as_bytes())?;
         f.sync_all()
     })();
-    if staged.is_err() {
+    if let Err(error) = staged {
         let _ = std::fs::remove_file(&tmp);
-        return;
+        return Err(error);
     }
     if path.exists() {
-        let _ = std::fs::copy(path, bak_path(path));
+        if let Err(error) = std::fs::copy(path, bak_path(path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
     }
-    let _ = std::fs::rename(&tmp, path);
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn save_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<(), String> {
+    std::fs::create_dir_all(dir()).map_err(|e| format!("cannot create LanFetch data directory: {e}"))?;
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("cannot serialize {}: {e}", path.display()))?;
+    write_atomic(path, &json).map_err(|e| format!("cannot persist {}: {e}", path.display()))
 }
 
 /// Read + parse a JSON state file, falling back to its `.bak` sibling
@@ -147,11 +164,8 @@ pub fn load_settings() -> Settings {
         .clamped()
 }
 
-pub fn save_settings(s: &Settings) {
-    let _ = std::fs::create_dir_all(dir());
-    if let Ok(json) = serde_json::to_string_pretty(s) {
-        write_atomic(&dir().join("settings.json"), &json);
-    }
+pub fn save_settings(s: &Settings) -> Result<(), String> {
+    save_json(&dir().join("settings.json"), s)
 }
 
 // ------------------------------------------------------------- web token
@@ -202,50 +216,61 @@ fn read_token_at(path: &std::path::Path) -> Option<String> {
     }
 }
 
-fn write_token_at(path: &std::path::Path, token: &str) {
+fn write_token_at(path: &std::path::Path, token: &str) -> std::io::Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TOKEN_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = TOKEN_TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let mut tmp_os = path.as_os_str().to_owned();
+    tmp_os.push(format!(".tmp-{}-{n}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    if let Ok(mut f) = opts.open(path) {
-        let _ = f.write_all(token.as_bytes());
-        let _ = f.sync_all();
+    let result = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(token.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    Ok(())
 }
 
-fn load_or_create_token_at(path: &std::path::Path) -> String {
+fn load_or_create_token_at(path: &std::path::Path) -> Result<String, String> {
     if let Some(t) = read_token_at(path) {
-        return t;
+        return Ok(t);
     }
     let token = generate_token();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create token directory: {e}"))?;
     }
-    write_token_at(path, &token);
-    token
+    write_token_at(path, &token).map_err(|e| format!("cannot persist web access token: {e}"))?;
+    Ok(token)
 }
 
 /// Load the install's web token, generating and persisting one on
 /// first run. Idempotent: an existing valid token is returned as-is.
-pub fn load_or_create_web_token() -> String {
+pub fn load_or_create_web_token() -> Result<String, String> {
     load_or_create_token_at(&web_token_path())
 }
 
 /// Replace the web token, invalidating every paired browser.
-pub fn regenerate_web_token() -> String {
+pub fn regenerate_web_token() -> Result<String, String> {
     let token = generate_token();
-    let _ = std::fs::create_dir_all(dir());
-    write_token_at(&web_token_path(), &token);
-    token
+    std::fs::create_dir_all(dir()).map_err(|e| format!("cannot create token directory: {e}"))?;
+    write_token_at(&web_token_path(), &token)
+        .map_err(|e| format!("cannot persist regenerated web access token: {e}"))?;
+    Ok(token)
 }
 
 /// The current web token, if one has been created.
@@ -296,11 +321,8 @@ pub fn load_sources() -> Vec<SourceItem> {
         .collect()
 }
 
-pub fn save_sources(items: &[SourceItem]) {
-    let _ = std::fs::create_dir_all(dir());
-    if let Ok(json) = serde_json::to_string_pretty(items) {
-        write_atomic(&dir().join("sources.json"), &json);
-    }
+pub fn save_sources(items: &[SourceItem]) -> Result<(), String> {
+    save_json(&dir().join("sources.json"), items)
 }
 
 // --------------------------------------------------------------- favorites
@@ -310,11 +332,8 @@ pub fn load_favorites() -> Vec<String> {
     read_json(&dir().join("favorites.json")).unwrap_or_default()
 }
 
-pub fn save_favorites(urls: &[String]) {
-    let _ = std::fs::create_dir_all(dir());
-    if let Ok(json) = serde_json::to_string_pretty(urls) {
-        write_atomic(&dir().join("favorites.json"), &json);
-    }
+pub fn save_favorites(urls: &[String]) -> Result<(), String> {
+    save_json(&dir().join("favorites.json"), urls)
 }
 
 // ------------------------------------------------------------------ tests
@@ -330,13 +349,22 @@ mod tests {
     #[test]
     fn atomic_write_round_trip() {
         let path = temp_path("roundtrip");
-        write_atomic(&path, "[\"a\",\"b\"]");
+        write_atomic(&path, "[\"a\",\"b\"]").unwrap();
         assert_eq!(
             read_json::<Vec<String>>(&path).unwrap(),
             vec!["a".to_string(), "b".to_string()]
         );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(bak_path(&path));
+    }
+
+    #[test]
+    fn atomic_write_reports_missing_parent_instead_of_claiming_success() {
+        let path = std::env::temp_dir()
+            .join(format!("lanfetch-missing-parent-{}", std::process::id()))
+            .join("state.json");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(write_atomic(&path, "[]").is_err());
     }
 
     #[test]
@@ -361,14 +389,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lanfetch-tok-{}", std::process::id()));
         let path = dir.join("web-token");
         let _ = std::fs::remove_dir_all(&dir);
-        let first = load_or_create_token_at(&path);
+        let first = load_or_create_token_at(&path).unwrap();
         assert_eq!(first.len(), 64, "256-bit token, hex-encoded");
         assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
         // Idempotent: a second load returns the same token.
-        assert_eq!(load_or_create_token_at(&path), first);
+        assert_eq!(load_or_create_token_at(&path).unwrap(), first);
         // A corrupt file is replaced, never trusted.
         std::fs::write(&path, "not-a-token").unwrap();
-        let healed = load_or_create_token_at(&path);
+        let healed = load_or_create_token_at(&path).unwrap();
         assert_ne!(healed, first);
         assert_eq!(healed.len(), 64);
         let _ = std::fs::remove_dir_all(&dir);
@@ -377,8 +405,8 @@ mod tests {
     #[test]
     fn corrupt_main_falls_back_to_bak() {
         let path = temp_path("fallback");
-        write_atomic(&path, "[\"good\"]");
-        write_atomic(&path, "[\"newer\"]"); // snapshots "good" into .bak
+        write_atomic(&path, "[\"good\"]").unwrap();
+        write_atomic(&path, "[\"newer\"]").unwrap(); // snapshots "good" into .bak
         std::fs::write(&path, "{torn").unwrap(); // simulate a torn write
         assert_eq!(
             read_json::<Vec<String>>(&path).unwrap(),
@@ -442,9 +470,6 @@ pub fn load_favorite_titles() -> Vec<FavTitle> {
     read_json(&dir().join("favorite_titles.json")).unwrap_or_default()
 }
 
-pub fn save_favorite_titles(titles: &[FavTitle]) {
-    let _ = std::fs::create_dir_all(dir());
-    if let Ok(json) = serde_json::to_string_pretty(titles) {
-        write_atomic(&dir().join("favorite_titles.json"), &json);
-    }
+pub fn save_favorite_titles(titles: &[FavTitle]) -> Result<(), String> {
+    save_json(&dir().join("favorite_titles.json"), titles)
 }

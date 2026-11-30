@@ -4,8 +4,28 @@ import com.lanfetch.app.data.DownloadState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.runBlocking
+import java.io.File
 
 class DownloadSinkUtilTest {
+
+    @Test fun fileSinkReportsPhysicalSizeAndHashesPersistedRanges() = runBlocking {
+        val file = File.createTempFile("lanfetch-sink-", ".part")
+        val sink = FileSink(file)
+        try {
+            sink.open()
+            val bytes = "lanfetch-integrity".toByteArray()
+            sink.write(0, bytes, 0, bytes.size)
+            assertEquals(bytes.size.toLong(), sink.size())
+            assertEquals(
+                "4be9d719740d8ff9fbd0b1aa88200c34a8ff8e9b4da85331ec62ff7ec6cd1bfc",
+                sink.checksum(0, bytes.size.toLong()),
+            )
+        } finally {
+            sink.close()
+            file.delete()
+        }
+    }
 
     @Test fun sanitizeKeepExtStripsIllegalCharsAndPreservesLongExtensions() {
         assertEquals("download.bin", sanitizeKeepExt("   "))

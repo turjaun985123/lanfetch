@@ -39,6 +39,18 @@ class SegmentPlannerTest {
         assertEquals(segs[3].end, decoded[3].end)
     }
 
+    @Test fun resumeDigestSurvivesPersistenceAndLegacyProgressIsUntrusted() {
+        val digest = "a".repeat(64)
+        val segment = Segment(0, 0, 99, downloaded = 40, sha256 = digest)
+        assertEquals(segment, SegmentPlanner.decode(SegmentPlanner.encode(listOf(segment))).single())
+        assertEquals(digest, segment.withDownloaded(40).sha256)
+        assertEquals(null, segment.withDownloaded(41).sha256)
+
+        val legacy = SegmentPlanner.decode("0-99-40").single()
+        assertEquals(40L, legacy.downloaded)
+        assertEquals(null, legacy.sha256)
+    }
+
     @Test fun unknownLengthSegmentDoesNotOverflowAndSurvivesPersistence() {
         val open = Segment(0, 0, Segment.OPEN_END)
         assertTrue(open.openEnded)

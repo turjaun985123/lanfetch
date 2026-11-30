@@ -439,8 +439,16 @@ class DownloadCoordinator(
             sink = createSink(rec)
             val preserved = sink.open()
             activeSinks[id] = sink
-            if (!preserved && segments.any { it.downloaded > 0 }) {
-                segments = segments.map { it.copy(downloaded = 0) }
+            val hasPartialBytes = segments.any { it.downloaded > 0 }
+            val resumeVerified = preserved && segments.filter { it.downloaded > 0 }.all { segment ->
+                val expectedHash = segment.sha256
+                expectedHash != null && sink.checksum(segment.start, segment.downloaded) == expectedHash
+            }
+            if (hasPartialBytes && !resumeVerified) {
+                // Legacy progress records have no digest. Discard them rather
+                // than trusting a sparse, truncated or externally modified part.
+                segments = segments.map { it.copy(downloaded = 0, sha256 = null) }
+                sink.truncate(0)
                 rec = rec.copy(
                     downloadedBytes = 0,
                     segments = SegmentPlanner.encode(segments),
@@ -487,6 +495,21 @@ class DownloadCoordinator(
                             plan
                         }
                     } ?: segments
+                    val coveredBytes = SegmentPlanner.totalDownloaded(finalSegments)
+                    val rangesComplete = if (finalSegments.size == 1 && finalSegments[0].openEnded) {
+                        finalSegments[0].downloaded == knownTotal
+                    } else {
+                        finalSegments.all { !it.openEnded && it.downloaded == it.length } &&
+                            finalSegments.sumOf { it.length } == knownTotal
+                    }
+                    val physicalSize = sink.size()
+                    if (knownTotal <= 0 || finalBytes != knownTotal || coveredBytes != knownTotal ||
+                        !rangesComplete || physicalSize != knownTotal
+                    ) {
+                        throw java.io.IOException(
+                            "Download integrity check failed (received $finalBytes/$knownTotal bytes; file size $physicalSize)",
+                        )
+                    }
                     val path = sink.finish()
                     val mediaUri = sink.mediaUri ?: rec.mediaUri
                     downloadDao.update(
@@ -506,6 +529,8 @@ class DownloadCoordinator(
                 }
 
                 is DownloadOutcome.Failed -> {
+                    val sealedSegments = sealSegments(sink, snapshot?.segments ?: segments)
+                    val sealedBytes = SegmentPlanner.totalDownloaded(sealedSegments)
                     val online = isOnline()
                     val wifiOk = !settings.wifiOnly || isOnWifi()
                     val state = if (!online || !wifiOk) DownloadState.PAUSED else DownloadState.FAILED
@@ -519,8 +544,8 @@ class DownloadCoordinator(
                             state = state,
                             error = error,
                             pauseReason = if (state == DownloadState.PAUSED) waitingCode(error) else null,
-                            downloadedBytes = snapshot?.downloaded ?: SegmentPlanner.totalDownloaded(segments),
-                            segments = SegmentPlanner.encode(snapshot?.segments ?: segments),
+                            downloadedBytes = sealedBytes,
+                            segments = SegmentPlanner.encode(sealedSegments),
                             totalBytes = total,
                             updatedAt = System.currentTimeMillis(),
                         )
@@ -554,12 +579,13 @@ class DownloadCoordinator(
                 val current = downloadDao.byId(id)
                 if (current != null && (current.state == DownloadState.RUNNING || current.state == DownloadState.QUEUED)) {
                     runCatching { sink?.sync() }
+                    val sealedSegments = sealSegments(sink, snapshot?.segments ?: segments)
                     val reason = pauseReasons.remove(id)
                     downloadDao.update(
                         current.copy(
                             state = DownloadState.PAUSED,
-                            downloadedBytes = snapshot?.downloaded ?: current.downloadedBytes,
-                            segments = SegmentPlanner.encode(snapshot?.segments ?: segments),
+                            downloadedBytes = SegmentPlanner.totalDownloaded(sealedSegments),
+                            segments = SegmentPlanner.encode(sealedSegments),
                             totalBytes = if (total > 0) total else current.totalBytes,
                             error = reason,
                             updatedAt = System.currentTimeMillis(),
@@ -570,6 +596,9 @@ class DownloadCoordinator(
             throw e
         } catch (e: Exception) {
             val snapshot = latest
+            runCatching { sink?.sync() }
+            val sealedSegments = sealSegments(sink, snapshot?.segments ?: segments)
+            val sealedBytes = SegmentPlanner.totalDownloaded(sealedSegments)
             val online = isOnline()
             val wifiOk = !settings.wifiOnly || isOnWifi()
             val state = if (!online || !wifiOk) DownloadState.PAUSED else DownloadState.FAILED
@@ -583,8 +612,8 @@ class DownloadCoordinator(
                     state = state,
                     error = error,
                     pauseReason = if (state == DownloadState.PAUSED) waitingCode(error) else null,
-                    downloadedBytes = snapshot?.downloaded ?: SegmentPlanner.totalDownloaded(segments),
-                    segments = SegmentPlanner.encode(snapshot?.segments ?: segments),
+                    downloadedBytes = sealedBytes,
+                    segments = SegmentPlanner.encode(sealedSegments),
                     totalBytes = total,
                     updatedAt = System.currentTimeMillis(),
                 )
@@ -598,6 +627,18 @@ class DownloadCoordinator(
             live.update { it - id }
         }
     }
+
+    /** Persist a digest for every downloaded prefix; unverifiable prefixes restart at zero. */
+    private suspend fun sealSegments(sink: DownloadSink?, segments: List<Segment>): List<Segment> =
+        segments.map { segment ->
+            if (segment.downloaded <= 0) {
+                segment.copy(sha256 = null)
+            } else {
+                val digest = sink?.checksum(segment.start, segment.downloaded)
+                if (digest == null) segment.copy(downloaded = 0, sha256 = null)
+                else segment.copy(sha256 = digest)
+            }
+        }
 
     /** Audit B10: derive the machine-readable pause code from the waiting reason. */
     private fun waitingCode(error: String): String? = when {

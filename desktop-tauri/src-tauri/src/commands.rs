@@ -350,22 +350,18 @@ pub fn start_download(
 /// full Title is always in the session cache), unfavoriting drops
 /// the snapshot again.
 #[tauri::command]
-pub fn toggle_favorite(state: State<'_, AppState>, folder_url: String) -> bool {
+pub fn toggle_favorite(state: State<'_, AppState>, folder_url: String) -> Result<bool, String> {
     let _snapshot_guard = lock(&state.favorite_snapshots);
-    let now_favorite = {
-        let mut favorites = lock(&state.favorites);
-        if let Some(pos) = favorites.iter().position(|u| u == &folder_url) {
-            favorites.remove(pos);
-            false
-        } else {
-            favorites.push(folder_url.clone());
-            true
-        }
+    let old_favorites = lock(&state.favorites).clone();
+    let mut next_favorites = old_favorites.clone();
+    let now_favorite = if let Some(pos) = next_favorites.iter().position(|u| u == &folder_url) {
+        next_favorites.remove(pos);
+        false
+    } else {
+        next_favorites.push(folder_url.clone());
+        true
     };
-    {
-        let favorites = lock(&state.favorites);
-        crate::store::save_favorites(&favorites);
-    }
+    let old_snapshots = crate::store::load_favorite_titles();
     let mut snapshots = crate::store::load_favorite_titles();
     snapshots.retain(|s| s.folder_url != folder_url);
     if now_favorite {
@@ -374,8 +370,13 @@ pub fn toggle_favorite(state: State<'_, AppState>, folder_url: String) -> bool {
             snapshots.push(crate::store::FavTitle::from(title));
         }
     }
-    crate::store::save_favorite_titles(&snapshots);
-    now_favorite
+    crate::store::save_favorite_titles(&snapshots)?;
+    if let Err(error) = crate::store::save_favorites(&next_favorites) {
+        let _ = crate::store::save_favorite_titles(&old_snapshots);
+        return Err(error);
+    }
+    *lock(&state.favorites) = next_favorites;
+    Ok(now_favorite)
 }
 
 /// The Favorites view's titles, from the persisted snapshots
@@ -545,7 +546,7 @@ pub fn update_settings(
     theme: String,
     language: String,
     onboarding_done: bool,
-) -> SettingsDto {
+) -> Result<SettingsDto, String> {
     let settings = crate::store::Settings {
         connections: connections.clamp(1, 32),
         max_concurrent: max_concurrent.clamp(1, 16),
@@ -553,8 +554,8 @@ pub fn update_settings(
         language,
         onboarding_done,
     };
-    state.manager.apply_settings(settings.clone());
-    SettingsDto::from(&settings)
+    state.manager.apply_settings(settings.clone())?;
+    Ok(SettingsDto::from(&settings))
 }
 
 /// The web API access token (ADR-003): Settings shows it so the
@@ -562,12 +563,12 @@ pub fn update_settings(
 /// regeneration — which locks out every previously paired
 /// device. Reading creates the token on first use.
 #[tauri::command]
-pub fn get_web_token() -> String {
+pub fn get_web_token() -> Result<String, String> {
     crate::store::load_or_create_web_token()
 }
 
 #[tauri::command]
-pub fn regenerate_web_token() -> String {
+pub fn regenerate_web_token() -> Result<String, String> {
     crate::store::regenerate_web_token()
 }
 
@@ -592,13 +593,17 @@ pub fn add_source(
     if sources.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
         return Err("A server with this name already exists.".to_string());
     }
+    let previous = sources.clone();
     sources.push(SourceItem {
         name,
         root_url,
         enabled: true,
         custom: true,
     });
-    crate::store::save_sources(&sources);
+    if let Err(error) = crate::store::save_sources(&sources) {
+        *sources = previous;
+        return Err(error);
+    }
     drop(sources);
     invalidate_catalog(&state);
     Ok(sources_dto(&state))
@@ -614,8 +619,12 @@ pub fn remove_source(state: State<'_, AppState>, name: String) -> Result<Vec<Sou
         }
         _ => {}
     }
+    let previous = sources.clone();
     sources.retain(|s| s.name != name);
-    crate::store::save_sources(&sources);
+    if let Err(error) = crate::store::save_sources(&sources) {
+        *sources = previous;
+        return Err(error);
+    }
     drop(sources);
     invalidate_catalog(&state);
     Ok(sources_dto(&state))
@@ -628,11 +637,15 @@ pub fn set_source_enabled(
     enabled: bool,
 ) -> Result<Vec<SourceDto>, String> {
     let mut sources = lock(&state.sources);
+    let previous = sources.clone();
     match sources.iter_mut().find(|s| s.name == name) {
         None => return Err("No such server.".to_string()),
         Some(s) => s.enabled = enabled,
     }
-    crate::store::save_sources(&sources);
+    if let Err(error) = crate::store::save_sources(&sources) {
+        *sources = previous;
+        return Err(error);
+    }
     drop(sources);
     invalidate_catalog(&state);
     Ok(sources_dto(&state))

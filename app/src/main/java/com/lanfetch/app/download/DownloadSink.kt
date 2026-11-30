@@ -22,6 +22,7 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.security.MessageDigest
 
 /** Destination abstraction: a plain file, or a pending MediaStore entry. */
 interface DownloadSink {
@@ -33,6 +34,10 @@ interface DownloadSink {
     suspend fun preallocate(totalBytes: Long)
     fun write(position: Long, data: ByteArray, offset: Int, length: Int)
     suspend fun sync()
+    /** Current physical length, before the destination is published. */
+    suspend fun size(): Long
+    /** SHA-256 of an already-written range, or null when it cannot be read. */
+    suspend fun checksum(position: Long, length: Long): String?
     suspend fun truncate(length: Long)
     suspend fun finish(): String
     fun close()
@@ -99,6 +104,28 @@ class FileSink(private val file: File) : DownloadSink {
 
     override suspend fun sync(): Unit = withContext(Dispatchers.IO) {
         channel?.force(false)
+    }
+
+    override suspend fun size(): Long = withContext(Dispatchers.IO) {
+        raf?.length() ?: -1L
+    }
+
+    override suspend fun checksum(position: Long, length: Long): String? = withContext(Dispatchers.IO) {
+        val handle = raf ?: return@withContext null
+        if (position < 0 || length < 0 || position > handle.length() || length > handle.length() - position) {
+            return@withContext null
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        handle.seek(position)
+        var remaining = length
+        while (remaining > 0) {
+            val read = handle.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+            if (read <= 0) return@withContext null
+            digest.update(buffer, 0, read)
+            remaining -= read
+        }
+        digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 
     override suspend fun truncate(length: Long): Unit = withContext(Dispatchers.IO) {
@@ -197,16 +224,50 @@ class MediaStoreSink(
         channel?.force(false)
     }
 
+    override suspend fun size(): Long = withContext(Dispatchers.IO) {
+        channel?.size() ?: -1L
+    }
+
+    override suspend fun checksum(position: Long, length: Long): String? = withContext(Dispatchers.IO) {
+        val target = uri ?: return@withContext null
+        val descriptor = context.contentResolver.openFileDescriptor(target, "r") ?: return@withContext null
+        descriptor.use { pfd ->
+            val input = java.io.FileInputStream(pfd.fileDescriptor)
+            input.channel.use { ch ->
+                val size = ch.size()
+                if (position < 0 || length < 0 || position > size || length > size - position) {
+                    return@withContext null
+                }
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteBuffer.allocate(64 * 1024)
+                var at = position
+                var remaining = length
+                while (remaining > 0) {
+                    buffer.clear()
+                    buffer.limit(minOf(buffer.capacity().toLong(), remaining).toInt())
+                    val read = ch.read(buffer, at)
+                    if (read <= 0) return@withContext null
+                    digest.update(buffer.array(), 0, read)
+                    at += read
+                    remaining -= read
+                }
+                digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            }
+        }
+    }
+
     override suspend fun truncate(length: Long): Unit = withContext(Dispatchers.IO) {
         channel?.truncate(length)
     }
 
     override suspend fun finish(): String = withContext(Dispatchers.IO) {
-        runCatching { channel?.force(true) }
+        channel?.force(true)
         close()
         val target = uri ?: return@withContext displayPath
         val values = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-        context.contentResolver.update(target, values, null, null)
+        if (context.contentResolver.update(target, values, null, null) <= 0) {
+            throw IOException("Cannot publish completed MediaStore download")
+        }
         val actualName = resolveDisplayName(target) ?: fileName
         "Downloads/LanFetch/$actualName"
     }
@@ -263,6 +324,10 @@ class LegacySink(
         inner.write(position, data, offset, length)
 
     override suspend fun sync() = inner.sync()
+
+    override suspend fun size() = inner.size()
+
+    override suspend fun checksum(position: Long, length: Long) = inner.checksum(position, length)
 
     override suspend fun truncate(length: Long) = inner.truncate(length)
 

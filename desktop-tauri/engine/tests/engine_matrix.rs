@@ -713,7 +713,7 @@ fn many_tasks_respect_concurrency_cap() {
     {
         let mut s = mgr.settings();
         s.max_concurrent = 2;
-        mgr.apply_settings(s);
+        mgr.apply_settings(s).unwrap();
     }
     let mut ids = Vec::new();
     for i in 0..6 {

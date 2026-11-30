@@ -404,11 +404,12 @@ impl Manager {
 
     /// Persist new settings and re-run the scheduler (a raised concurrency
     /// limit starts waiting downloads immediately).
-    pub fn apply_settings(self: &Arc<Self>, s: Settings) {
-        save_settings(&s);
+    pub fn apply_settings(self: &Arc<Self>, s: Settings) -> Result<(), String> {
+        save_settings(&s)?;
         *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = s;
         self.pump();
         self.wake();
+        Ok(())
     }
 
     pub fn wake(&self) {
@@ -459,7 +460,7 @@ impl Manager {
             .map(|t| (t.state, t.fraction()))
     }
 
-    pub fn save(&self) {
+    pub fn save(&self) -> Result<(), String> {
         let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let saved: Vec<PersistedTask> = tasks
@@ -497,11 +498,19 @@ impl Manager {
             })
             .collect();
         drop(tasks);
-        let _ = std::fs::create_dir_all(data_dir());
-        if let Ok(json) = serde_json::to_string_pretty(&saved) {
-            // Atomic write + .bak snapshot: a crash mid-save must not
-            // tear the only copy of the queue and its resume state.
-            crate::store::write_atomic(&state_file(), &json);
+        std::fs::create_dir_all(data_dir())
+            .map_err(|e| format!("cannot create download state directory: {e}"))?;
+        let json = serde_json::to_string_pretty(&saved)
+            .map_err(|e| format!("cannot serialize download state: {e}"))?;
+        // Atomic write + .bak snapshot: a crash mid-save must not
+        // tear the only copy of the queue and its resume state.
+        crate::store::write_atomic(&state_file(), &json)
+            .map_err(|e| format!("cannot persist download state: {e}"))
+    }
+
+    fn save_logged(&self) {
+        if let Err(error) = self.save() {
+            eprintln!("LanFetch: {error}");
         }
     }
 
@@ -572,7 +581,7 @@ impl Manager {
             Act::Nothing => {}
             Act::Retry(id) => self.start(id),
             Act::Probe(id) => {
-                self.save();
+                self.save_logged();
                 self.bump();
                 self.wake();
                 self.probe_task(id);
@@ -657,7 +666,7 @@ impl Manager {
                                 t.state = DlState::Queued;
                             }
                         }
-                        mgr.save();
+                        mgr.save_logged();
                         mgr.bump();
                         if !paused_intent {
                             mgr.pump();
@@ -675,7 +684,7 @@ impl Manager {
                                 failed_name = t.name.clone();
                             }
                         }
-                        mgr.save();
+                        mgr.save_logged();
                         mgr.bump();
                         mgr.wake();
                         if !failed_name.is_empty() {
@@ -699,7 +708,7 @@ impl Manager {
                         }
                     }
                 }
-                mgr.save();
+                mgr.save_logged();
                 mgr.bump();
                 mgr.wake();
             }
@@ -883,7 +892,7 @@ impl Manager {
                         // loses at most ~5 s of progress, not everything
                         // since the last state transition.
                         if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
-                            mgr.save();
+                            mgr.save_logged();
                             last_checkpoint = std::time::Instant::now();
                         }
                         mgr.wake();
@@ -1009,7 +1018,7 @@ impl Manager {
                 notify("Download failed", &format!("{name}: {err}"));
             }
             mgr.bump();
-            mgr.save();
+            mgr.save_logged();
             mgr.pump();
             mgr.wake();
         });
@@ -1060,7 +1069,7 @@ impl Manager {
             let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks.retain(|t| t.state != DlState::Completed);
         }
-        self.save();
+        self.save_logged();
         self.bump();
         self.wake();
     }
@@ -1081,7 +1090,7 @@ impl Manager {
                 let _ = std::fs::remove_file(downloads_dir().join(format!("{}.part", t.name)));
             }
         }
-        self.save();
+        self.save_logged();
         self.bump();
         self.wake();
     }
