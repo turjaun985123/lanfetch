@@ -67,8 +67,9 @@ pub fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<(
     Ok(())
 }
 
-fn save_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<(), String> {
-    std::fs::create_dir_all(dir()).map_err(|e| format!("cannot create LanFetch data directory: {e}"))?;
+fn save_json<T: Serialize + ?Sized>(path: &std::path::Path, value: &T) -> Result<(), String> {
+    std::fs::create_dir_all(dir())
+        .map_err(|e| format!("cannot create LanFetch data directory: {e}"))?;
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| format!("cannot serialize {}: {e}", path.display()))?;
     write_atomic(path, &json).map_err(|e| format!("cannot persist {}: {e}", path.display()))
