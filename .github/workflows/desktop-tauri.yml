@@ -201,7 +201,7 @@ jobs:
           dpkg-deb -I "$DEB"
 
       - name: Upload .deb artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lanfetch-deb
           path: desktop-tauri/lanfetch_*_amd64.deb
@@ -222,7 +222,7 @@ jobs:
           echo "lanfetch-web links no GUI libraries ✓"
 
       - name: Upload web binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lanfetch-web
           path: desktop-tauri/lanfetch-web-*
@@ -277,7 +277,7 @@ jobs:
           echo "lanfetch-web (arm64) links no GUI libraries ✓"
 
       - name: Upload web binary (arm64) artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lanfetch-web-arm64
           path: desktop-tauri/lanfetch-web-*-linux-arm64
@@ -336,7 +336,7 @@ jobs:
           file "lanfetch-web-${VERSION}-android-arm64"
 
       - name: Upload web binary (Android arm64) artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lanfetch-web-android-arm64
           path: desktop-tauri/lanfetch-web-*-android-arm64
